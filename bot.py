@@ -8,21 +8,47 @@ from typing import Optional
 import aiohttp
 import discord
 from discord import app_commands
-from discord.ext import commands
+from discord.ext import commands, tasks
 
 PLIK_BAZY = "baza_eh.json"
+
+EMOTKA_AKTYWNY = "🟢"
+EMOTKA_NIEAKTYWNY = "🔴"
+EMOTKA_KROPKA = "🟣"
+
+# Słowa kluczowe, po których bot sam rozpoznaje role administracyjne
+SLOWA_ADMIN = [
+    "owner", "co-owner", "zastępca", "zastepca", "zarząd", "zarzad",
+    "head", "staff", "technik", "dev", "opiekun", "opk",
+    "admin", "administrator", "adm", "mod", "moderator",
+    "helper", "support", "sup", "trial", "kierownik", "dyrektor",
+    "właściciel", "wlasciciel", "prowadzący", "prowadzacy"
+]
+
+# Słowa kluczowe ról, które mają być na pewno pomijane przy auto-wykrywaniu
+SLOWA_WYKLUCZONE = [
+    "cywil", "obywatel", "blacklista", "blacklist", "ban", "mute",
+    "zweryfikowany", "niezweryfikowany", "gracz", "member", "user", "bot"
+]
 
 
 def wczytaj_baze() -> dict:
     domyslna = {
         "zweryfikowani": {},
-        "role_weryfikacji": {}
+        "role_weryfikacji": {},
+        "przedzialki_role": [],
+        "obsada_role": [],          # lista ID ról aktywnie wyświetlanych w obsadzie
+        "obsada_wykluczone": [],    # role ręcznie odjęte przez /korekta odejmij
+        "obsada_kanal": None,
+        "obsada_wiadomosci": [],
     }
     if not os.path.exists(PLIK_BAZY):
         return domyslna
     try:
         with open(PLIK_BAZY, "r", encoding="utf-8") as f:
             dane = json.load(f)
+        if not isinstance(dane, dict):
+            return domyslna
         for k, v in domyslna.items():
             if k not in dane:
                 dane[k] = v
@@ -37,6 +63,163 @@ def zapisz_baze(dane: dict) -> None:
 
 
 baza = wczytaj_baze()
+
+
+def czy_rola_administracyjna(rola: discord.Role) -> bool:
+    if rola.is_default() or rola.managed:
+        return False
+    nazwa = rola.name.lower()
+    if any(wykl in nazwa for wykl in SLOWA_WYKLUCZONE):
+        return False
+    return any(slowo in nazwa for slowo in SLOWA_ADMIN)
+
+
+def pobierz_role_do_obsady(guild: discord.Guild) -> list[int]:
+    przedzialki_ids = {int(x) for x in baza.get("przedzialki_role", []) if str(x).isdigit()}
+    wykluczone_ids = {int(x) for x in baza.get("obsada_wykluczone", []) if str(x).isdigit()}
+    zapisane_ids = [int(x) for x in baza.get("obsada_role", []) if str(x).isdigit()]
+
+    # Jeśli lista obsady nie była jeszcze zainicjalizowana, wykryj automatycznie
+    if not zapisane_ids:
+        wykryte = [
+            r.id for r in guild.roles
+            if r.id not in przedzialki_ids
+            and r.id not in wykluczone_ids
+            and czy_rola_administracyjna(r)
+        ]
+        baza["obsada_role"] = wykryte
+        zapisz_baze(baza)
+        return wykryte
+
+    return [rid for rid in zapisane_ids if rid not in przedzialki_ids]
+
+
+def podziel_na_wiadomosci(linie: list[str], limit: int = 1950) -> list[str]:
+    czesci: list[str] = []
+    aktualna = ""
+
+    for linia in linie:
+        kandydat = f"{aktualna}\n{linia}" if aktualna else linia
+        if len(kandydat) > limit:
+            if aktualna:
+                czesci.append(aktualna.strip())
+            if len(linia) > limit:
+                for i in range(0, len(linia), limit):
+                    czesci.append(linia[i:i + limit].strip())
+                aktualna = ""
+            else:
+                aktualna = linia
+        else:
+            aktualna = kandydat
+
+    if aktualna.strip():
+        czesci.append(aktualna.strip())
+
+    return czesci or ["Brak danych do wyświetlenia."]
+
+
+def generuj_czesci_obsady(guild: discord.Guild) -> list[str]:
+    przedzialki_ids = [int(x) for x in baza.get("przedzialki_role", []) if str(x).isdigit()]
+    obsada_ids = set(pobierz_role_do_obsady(guild))
+
+    przedzialki = [r for r in guild.roles if r.id in przedzialki_ids and not r.is_default()]
+    przedzialki.sort(key=lambda r: r.position, reverse=True)
+
+    role_zwykle = [
+        r for r in guild.roles
+        if r.id in obsada_ids and not r.is_default() and r.id not in przedzialki_ids
+    ]
+    role_zwykle.sort(key=lambda r: r.position, reverse=True)
+
+    linie: list[str] = ["**OBSADA ADMIN**", "", "", ""]
+
+    if not przedzialki:
+        if not role_zwykle:
+            linie.append(f"{EMOTKA_KROPKA} Brak ról w obsadzie (użyj `/korekta` aby dodać role).")
+            return podziel_na_wiadomosci(linie)
+        for rola in role_zwykle:
+            linie.append(rola.mention)
+            if rola.members:
+                for member in rola.members:
+                    status_txt = (
+                        f"{EMOTKA_AKTYWNY} (Aktywny/a)"
+                        if member.status != discord.Status.offline
+                        else f"{EMOTKA_NIEAKTYWNY} (Nieaktywny/a)"
+                    )
+                    linie.append(f"{EMOTKA_KROPKA} {member.mention} {status_txt}")
+            else:
+                linie.append(f"{EMOTKA_KROPKA} Brak")
+            linie.append("")
+        return podziel_na_wiadomosci(linie)
+
+    for idx, przedzial in enumerate(przedzialki):
+        gorna_granica = przedzial.position
+        dolna_granica = przedzialki[idx + 1].position if idx + 1 < len(przedzialki) else -1
+
+        linie.append(przedzial.mention)
+        linie.extend(["", "", ""])
+
+        role_w_sekcji = [
+            r for r in role_zwykle
+            if dolna_granica < r.position < gorna_granica
+        ]
+
+        if not role_w_sekcji:
+            linie.append(f"{EMOTKA_KROPKA} Brak ról")
+            linie.append("")
+            continue
+
+        for rola in role_w_sekcji:
+            linie.append(rola.mention)
+            if rola.members:
+                for member in rola.members:
+                    status_txt = (
+                        f"{EMOTKA_AKTYWNY} (Aktywny/a)"
+                        if member.status != discord.Status.offline
+                        else f"{EMOTKA_NIEAKTYWNY} (Nieaktywny/a)"
+                    )
+                    linie.append(f"{EMOTKA_KROPKA} {member.mention} {status_txt}")
+            else:
+                linie.append(f"{EMOTKA_KROPKA} Brak")
+            linie.append("")
+
+    return podziel_na_wiadomosci(linie)
+
+
+async def zaktualizuj_wiadomosci_obsady(bot_client: commands.Bot) -> None:
+    kanal_id = baza.get("obsada_kanal")
+    msg_ids = baza.get("obsada_wiadomosci", [])
+    if not kanal_id or not msg_ids:
+        return
+
+    kanal = bot_client.get_channel(int(kanal_id))
+    if not isinstance(kanal, discord.TextChannel) or not kanal.guild:
+        return
+
+    czesci = generuj_czesci_obsady(kanal.guild)
+
+    # Jeśli liczba wiadomości się zmieniła (np. po dodaniu/odjęciu ról przez /korekta), wyślij nowe i usuń stare
+    if len(czesci) != len(msg_ids):
+        for old_id in msg_ids:
+            try:
+                old_msg = await kanal.fetch_message(int(old_id))
+                await old_msg.delete()
+            except Exception:
+                pass
+        nowe_ids = []
+        for tresc in czesci:
+            msg = await kanal.send(content=tresc, allowed_mentions=discord.AllowedMentions.none())
+            nowe_ids.append(msg.id)
+        baza["obsada_wiadomosci"] = nowe_ids
+        zapisz_baze(baza)
+        return
+
+    try:
+        for msg_id, tresc in zip(msg_ids, czesci):
+            msg = await kanal.fetch_message(int(msg_id))
+            await msg.edit(content=tresc, allowed_mentions=discord.AllowedMentions.none())
+    except Exception as e:
+        print(f"Błąd odświeżania obsady: {e}")
 
 
 def pobierz_role_weryfikacji(guild: Optional[discord.Guild], channel_id: Optional[int] = None) -> Optional[discord.Role]:
@@ -154,6 +337,7 @@ class ProjectEHBot(commands.Bot):
     def __init__(self):
         intents = discord.Intents.default()
         intents.members = True
+        intents.presences = True
         intents.message_content = True
         super().__init__(command_prefix="!", intents=intents)
 
@@ -164,7 +348,13 @@ class ProjectEHBot(commands.Bot):
 
     async def on_ready(self):
         await self.change_presence(activity=discord.Activity(type=discord.ActivityType.playing, name="Project EH"))
+        if not self.odswiez_obsade.is_running():
+            self.odswiez_obsade.start()
         print(f"Project EH online jako {self.user}!")
+
+    @tasks.loop(seconds=60)
+    async def odswiez_obsade(self):
+        await zaktualizuj_wiadomosci_obsady(self)
 
 
 bot = ProjectEHBot()
@@ -194,6 +384,190 @@ async def weryfikacja_cmd(interaction: discord.Interaction, rola: discord.Role):
         timestamp=datetime.now()
     )
     await interaction.response.send_message(embed=embed, view=VerifyPanelView())
+
+
+@bot.tree.command(name="przedzialki", description="Ustawia role-przedziałki (do 10 ról) do obsady administracji")
+@app_commands.describe(
+    rola1="Przedziałka 1",
+    rola2="Przedziałka 2",
+    rola3="Przedziałka 3",
+    rola4="Przedziałka 4",
+    rola5="Przedziałka 5",
+    rola6="Przedziałka 6",
+    rola7="Przedziałka 7",
+    rola8="Przedziałka 8",
+    rola9="Przedziałka 9",
+    rola10="Przedziałka 10",
+    wyczysc="True = nadpisuje poprzednią listę przedziałek"
+)
+async def przedzialki_cmd(
+    interaction: discord.Interaction,
+    rola1: discord.Role,
+    rola2: Optional[discord.Role] = None,
+    rola3: Optional[discord.Role] = None,
+    rola4: Optional[discord.Role] = None,
+    rola5: Optional[discord.Role] = None,
+    rola6: Optional[discord.Role] = None,
+    rola7: Optional[discord.Role] = None,
+    rola8: Optional[discord.Role] = None,
+    rola9: Optional[discord.Role] = None,
+    rola10: Optional[discord.Role] = None,
+    wyczysc: bool = True
+):
+    if not interaction.guild or not isinstance(interaction.user, discord.Member):
+        return
+    if not interaction.user.guild_permissions.administrator:
+        await interaction.response.send_message("❌ Tylko administrator może ustawiać przedziałki!", ephemeral=True)
+        return
+
+    wybrane = [r for r in [rola1, rola2, rola3, rola4, rola5, rola6, rola7, rola8, rola9, rola10] if r is not None]
+    lista_ids = [] if wyczysc else [int(x) for x in baza.get("przedzialki_role", []) if str(x).isdigit()]
+
+    for r in wybrane:
+        if r.id not in lista_ids:
+            lista_ids.append(r.id)
+
+    baza["przedzialki_role"] = lista_ids
+    zapisz_baze(baza)
+
+    mentions = ", ".join(f"<@&{rid}>" for rid in lista_ids)
+    await interaction.response.send_message(f"✅ Zapisano przedziałki ({len(lista_ids)}): {mentions}", ephemeral=True)
+
+
+@bot.tree.command(name="obsada", description="Automatycznie wykrywa role administracyjne, wysyła obsadę i odświeża ją")
+@app_commands.describe(
+    kanal="Kanał, na którym ma być obsada (domyślnie obecny)",
+    od_nowa="True = wykrywa role administracyjne od zera (resetuje poprzednią listę)"
+)
+async def obsada_cmd(
+    interaction: discord.Interaction,
+    kanal: Optional[discord.TextChannel] = None,
+    od_nowa: bool = False
+):
+    if not interaction.guild or not isinstance(interaction.user, discord.Member):
+        return
+    if not interaction.user.guild_permissions.administrator:
+        await interaction.response.send_message("❌ Tylko administrator może ustawić obsadę!", ephemeral=True)
+        return
+
+    cel = kanal or interaction.channel
+    if not isinstance(cel, discord.TextChannel):
+        await interaction.response.send_message("❌ Nieprawidłowy kanał.", ephemeral=True)
+        return
+
+    if od_nowa:
+        baza["obsada_role"] = []
+        baza["obsada_wykluczone"] = []
+
+    czesci = generuj_czesci_obsady(interaction.guild)
+    msg_ids: list[int] = []
+
+    for tresc in czesci:
+        msg = await cel.send(content=tresc, allowed_mentions=discord.AllowedMentions.none())
+        msg_ids.append(msg.id)
+
+    baza["obsada_kanal"] = cel.id
+    baza["obsada_wiadomosci"] = msg_ids
+    zapisz_baze(baza)
+
+    await interaction.response.send_message(
+        f"✅ Wysłano obsadę ({len(msg_ids)} wiad., wykryto {len(baza['obsada_role'])} ról) na {cel.mention}.\n"
+        f"Aby dodać lub usunąć role z listy, użyj `/korekta`.",
+        ephemeral=True
+    )
+
+
+@bot.tree.command(name="korekta", description="Dodaje lub odejmuje role (do 10 naraz) z listy obsady administracji")
+@app_commands.describe(
+    akcja="Wybierz: dodaj albo odejmij",
+    rola1="Rola 1",
+    rola2="Rola 2",
+    rola3="Rola 3",
+    rola4="Rola 4",
+    rola5="Rola 5",
+    rola6="Rola 6",
+    rola7="Rola 7",
+    rola8="Rola 8",
+    rola9="Rola 9",
+    rola10="Rola 10",
+)
+@app_commands.choices(akcja=[
+    app_commands.Choice(name="dodaj", value="dodaj"),
+    app_commands.Choice(name="odejmij", value="odejmij"),
+])
+async def korekta_cmd(
+    interaction: discord.Interaction,
+    akcja: app_commands.Choice[str],
+    rola1: discord.Role,
+    rola2: Optional[discord.Role] = None,
+    rola3: Optional[discord.Role] = None,
+    rola4: Optional[discord.Role] = None,
+    rola5: Optional[discord.Role] = None,
+    rola6: Optional[discord.Role] = None,
+    rola7: Optional[discord.Role] = None,
+    rola8: Optional[discord.Role] = None,
+    rola9: Optional[discord.Role] = None,
+    rola10: Optional[discord.Role] = None,
+):
+    if not interaction.guild or not isinstance(interaction.user, discord.Member):
+        return
+    if not interaction.user.guild_permissions.administrator:
+        await interaction.response.send_message("❌ Tylko administrator może używać `/korekta`!", ephemeral=True)
+        return
+
+    await interaction.response.defer(ephemeral=True)
+
+    wybrane = [r for r in [rola1, rola2, rola3, rola4, rola5, rola6, rola7, rola8, rola9, rola10] if r is not None]
+    aktualne_ids = pobierz_role_do_obsady(interaction.guild)
+    wykluczone_ids = [int(x) for x in baza.get("obsada_wykluczone", []) if str(x).isdigit()]
+
+    if akcja.value == "dodaj":
+        dodane = []
+        juz_sa = []
+        for r in wybrane:
+            if r.id in wykluczone_ids:
+                wykluczone_ids.remove(r.id)
+            if r.id not in aktualne_ids:
+                aktualne_ids.append(r.id)
+                dodane.append(r.mention)
+            else:
+                juz_sa.append(r.mention)
+
+        baza["obsada_role"] = aktualne_ids
+        baza["obsada_wykluczone"] = wykluczone_ids
+        zapisz_baze(baza)
+        await zaktualizuj_wiadomosci_obsady(bot)
+
+        opis = []
+        if dodane:
+            opis.append(f"✅ Dodano do obsady: {', '.join(dodane)}")
+        if juz_sa:
+            opis.append(f"ℹ️ Te role już były na liście: {', '.join(juz_sa)}")
+        await interaction.followup.send("\n".join(opis), ephemeral=True)
+
+    else:  # odejmij
+        usuniete = []
+        brak_na_liscie = []
+        for r in wybrane:
+            if r.id in aktualne_ids:
+                aktualne_ids.remove(r.id)
+                if r.id not in wykluczone_ids:
+                    wykluczone_ids.append(r.id)
+                usuniete.append(r.mention)
+            else:
+                brak_na_liscie.append(r.mention)
+
+        baza["obsada_role"] = aktualne_ids
+        baza["obsada_wykluczone"] = wykluczone_ids
+        zapisz_baze(baza)
+        await zaktualizuj_wiadomosci_obsady(bot)
+
+        opis = []
+        if usuniete:
+            opis.append(f"✅ Usunięto z obsady: {', '.join(usuniete)}")
+        if brak_na_liscie:
+            opis.append(f"❌ Danej roli nie ma wpisanej w obsadę: {', '.join(brak_na_liscie)}")
+        await interaction.followup.send("\n".join(opis), ephemeral=True)
 
 
 if __name__ == "__main__":
