@@ -1,14 +1,18 @@
-TOKEN = "MTU4NzE1NDI2Njg5MDU3MTkyMQ.GdGPpF.sSuk5dK9sh2cmKnE5W1RKwNj6mbkO4Z4XTBTyY"
 
+import asyncio
 import json
 import os
 import random
+import sys
 from datetime import datetime
 from typing import Optional
+
 import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
+
+TOKEN = "MTU4NzE1NDI2Njg5MDU3MTkyMQ.GQ9aCF.NdLydcCe4oGk2RUy5jGvIpUsbw_pin9UaF2KWk"
 
 PLIK_BAZY = "baza_eh.json"
 
@@ -16,7 +20,6 @@ EMOTKA_AKTYWNY = "🟢"
 EMOTKA_NIEAKTYWNY = "🔴"
 EMOTKA_KROPKA = "🟣"
 
-# Słowa kluczowe, po których bot sam rozpoznaje role administracyjne
 SLOWA_ADMIN = [
     "owner", "co-owner", "zastępca", "zastepca", "zarząd", "zarzad",
     "head", "staff", "technik", "dev", "opiekun", "opk",
@@ -25,11 +28,12 @@ SLOWA_ADMIN = [
     "właściciel", "wlasciciel", "prowadzący", "prowadzacy"
 ]
 
-# Słowa kluczowe ról, które mają być na pewno pomijane przy auto-wykrywaniu
 SLOWA_WYKLUCZONE = [
     "cywil", "obywatel", "blacklista", "blacklist", "ban", "mute",
     "zweryfikowany", "niezweryfikowany", "gracz", "member", "user", "bot"
 ]
+
+OBSADA_LOCK = asyncio.Lock()
 
 
 def wczytaj_baze() -> dict:
@@ -37,8 +41,8 @@ def wczytaj_baze() -> dict:
         "zweryfikowani": {},
         "role_weryfikacji": {},
         "przedzialki_role": [],
-        "obsada_role": [],          # lista ID ról aktywnie wyświetlanych w obsadzie
-        "obsada_wykluczone": [],    # role ręcznie odjęte przez /korekta odejmij
+        "obsada_role": [],
+        "obsada_wykluczone": [],
         "obsada_kanal": None,
         "obsada_wiadomosci": [],
     }
@@ -48,18 +52,26 @@ def wczytaj_baze() -> dict:
         with open(PLIK_BAZY, "r", encoding="utf-8") as f:
             dane = json.load(f)
         if not isinstance(dane, dict):
-            return domyslna
+            raise ValueError("Baza nie jest obiektem JSON")
         for k, v in domyslna.items():
             if k not in dane:
                 dane[k] = v
         return dane
-    except Exception:
+    except Exception as e:
+        backup_nazwa = f"{PLIK_BAZY}.bak"
+        try:
+            os.replace(PLIK_BAZY, backup_nazwa)
+            print(f"[BAZA] Uszkodzony plik przeniesiono do {backup_nazwa}: {e}")
+        except Exception:
+            print(f"[BAZA] Błąd odczytu bazy: {e}")
         return domyslna
 
 
 def zapisz_baze(dane: dict) -> None:
-    with open(PLIK_BAZY, "w", encoding="utf-8") as f:
+    tmp_plik = f"{PLIK_BAZY}.tmp"
+    with open(tmp_plik, "w", encoding="utf-8") as f:
         json.dump(dane, f, ensure_ascii=False, indent=2)
+    os.replace(tmp_plik, PLIK_BAZY)
 
 
 baza = wczytaj_baze()
@@ -79,7 +91,6 @@ def pobierz_role_do_obsady(guild: discord.Guild) -> list[int]:
     wykluczone_ids = {int(x) for x in baza.get("obsada_wykluczone", []) if str(x).isdigit()}
     zapisane_ids = [int(x) for x in baza.get("obsada_role", []) if str(x).isdigit()]
 
-    # Jeśli lista obsady nie była jeszcze zainicjalizowana, wykryj automatycznie
     if not zapisane_ids:
         wykryte = [
             r.id for r in guild.roles
@@ -99,16 +110,29 @@ def podziel_na_wiadomosci(linie: list[str], limit: int = 1950) -> list[str]:
     aktualna = ""
 
     for linia in linie:
+        if len(linia) > limit:
+            if aktualna.strip():
+                czesci.append(aktualna.strip())
+                aktualna = ""
+            tokeny = linia.split(" ")
+            chunk = ""
+            for token in tokeny:
+                kandydat_token = f"{chunk} {token}".strip() if chunk else token
+                if len(kandydat_token) > limit:
+                    if chunk:
+                        czesci.append(chunk)
+                    chunk = token[:limit]
+                else:
+                    chunk = kandydat_token
+            if chunk:
+                czesci.append(chunk)
+            continue
+
         kandydat = f"{aktualna}\n{linia}" if aktualna else linia
         if len(kandydat) > limit:
-            if aktualna:
+            if aktualna.strip():
                 czesci.append(aktualna.strip())
-            if len(linia) > limit:
-                for i in range(0, len(linia), limit):
-                    czesci.append(linia[i:i + limit].strip())
-                aktualna = ""
-            else:
-                aktualna = linia
+            aktualna = linia
         else:
             aktualna = kandydat
 
@@ -131,7 +155,7 @@ def generuj_czesci_obsady(guild: discord.Guild) -> list[str]:
     ]
     role_zwykle.sort(key=lambda r: r.position, reverse=True)
 
-    linie: list[str] = ["**OBSADA ADMIN**", "", "", ""]
+    linie: list[str] = ["**OBSADA ADMIN**", "", "\u200b", ""]
 
     if not przedzialki:
         if not role_zwykle:
@@ -157,7 +181,7 @@ def generuj_czesci_obsady(guild: discord.Guild) -> list[str]:
         dolna_granica = przedzialki[idx + 1].position if idx + 1 < len(przedzialki) else -1
 
         linie.append(przedzial.mention)
-        linie.extend(["", "", ""])
+        linie.extend(["", "\u200b", ""])
 
         role_w_sekcji = [
             r for r in role_zwykle
@@ -187,39 +211,39 @@ def generuj_czesci_obsady(guild: discord.Guild) -> list[str]:
 
 
 async def zaktualizuj_wiadomosci_obsady(bot_client: commands.Bot) -> None:
-    kanal_id = baza.get("obsada_kanal")
-    msg_ids = baza.get("obsada_wiadomosci", [])
-    if not kanal_id or not msg_ids:
-        return
+    async with OBSADA_LOCK:
+        kanal_id = baza.get("obsada_kanal")
+        msg_ids = list(baza.get("obsada_wiadomosci", []))
+        if not kanal_id or not msg_ids:
+            return
 
-    kanal = bot_client.get_channel(int(kanal_id))
-    if not isinstance(kanal, discord.TextChannel) or not kanal.guild:
-        return
+        kanal = bot_client.get_channel(int(kanal_id))
+        if not isinstance(kanal, discord.TextChannel) or not kanal.guild:
+            return
 
-    czesci = generuj_czesci_obsady(kanal.guild)
+        czesci = generuj_czesci_obsady(kanal.guild)
 
-    # Jeśli liczba wiadomości się zmieniła (np. po dodaniu/odjęciu ról przez /korekta), wyślij nowe i usuń stare
-    if len(czesci) != len(msg_ids):
-        for old_id in msg_ids:
-            try:
-                old_msg = await kanal.fetch_message(int(old_id))
-                await old_msg.delete()
-            except Exception:
-                pass
-        nowe_ids = []
-        for tresc in czesci:
-            msg = await kanal.send(content=tresc, allowed_mentions=discord.AllowedMentions.none())
-            nowe_ids.append(msg.id)
-        baza["obsada_wiadomosci"] = nowe_ids
-        zapisz_baze(baza)
-        return
+        if len(czesci) != len(msg_ids):
+            nowe_ids = []
+            for tresc in czesci:
+                msg = await kanal.send(content=tresc, allowed_mentions=discord.AllowedMentions.none())
+                nowe_ids.append(msg.id)
+            baza["obsada_wiadomosci"] = nowe_ids
+            zapisz_baze(baza)
+            for old_id in msg_ids:
+                try:
+                    old_msg = await kanal.fetch_message(int(old_id))
+                    await old_msg.delete()
+                except Exception:
+                    pass
+            return
 
-    try:
-        for msg_id, tresc in zip(msg_ids, czesci):
-            msg = await kanal.fetch_message(int(msg_id))
-            await msg.edit(content=tresc, allowed_mentions=discord.AllowedMentions.none())
-    except Exception as e:
-        print(f"Błąd odświeżania obsady: {e}")
+        try:
+            for msg_id, tresc in zip(msg_ids, czesci):
+                msg = await kanal.fetch_message(int(msg_id))
+                await msg.edit(content=tresc, allowed_mentions=discord.AllowedMentions.none())
+        except Exception as e:
+            print(f"Błąd odświeżania obsady: {e}")
 
 
 def pobierz_role_weryfikacji(guild: Optional[discord.Guild], channel_id: Optional[int] = None) -> Optional[discord.Role]:
@@ -455,20 +479,21 @@ async def obsada_cmd(
         await interaction.response.send_message("❌ Nieprawidłowy kanał.", ephemeral=True)
         return
 
-    if od_nowa:
-        baza["obsada_role"] = []
-        baza["obsada_wykluczone"] = []
+    async with OBSADA_LOCK:
+        if od_nowa:
+            baza["obsada_role"] = []
+            baza["obsada_wykluczone"] = []
 
-    czesci = generuj_czesci_obsady(interaction.guild)
-    msg_ids: list[int] = []
+        czesci = generuj_czesci_obsady(interaction.guild)
+        msg_ids: list[int] = []
 
-    for tresc in czesci:
-        msg = await cel.send(content=tresc, allowed_mentions=discord.AllowedMentions.none())
-        msg_ids.append(msg.id)
+        for tresc in czesci:
+            msg = await cel.send(content=tresc, allowed_mentions=discord.AllowedMentions.none())
+            msg_ids.append(msg.id)
 
-    baza["obsada_kanal"] = cel.id
-    baza["obsada_wiadomosci"] = msg_ids
-    zapisz_baze(baza)
+        baza["obsada_kanal"] = cel.id
+        baza["obsada_wiadomosci"] = msg_ids
+        zapisz_baze(baza)
 
     await interaction.response.send_message(
         f"✅ Wysłano obsadę ({len(msg_ids)} wiad., wykryto {len(baza['obsada_role'])} ról) na {cel.mention}.\n"
@@ -545,7 +570,7 @@ async def korekta_cmd(
             opis.append(f"ℹ️ Te role już były na liście: {', '.join(juz_sa)}")
         await interaction.followup.send("\n".join(opis), ephemeral=True)
 
-    else:  # odejmij
+    else:
         usuniete = []
         brak_na_liscie = []
         for r in wybrane:
@@ -571,4 +596,11 @@ async def korekta_cmd(
 
 
 if __name__ == "__main__":
-    bot.run(TOKEN)
+    if not TOKEN or TOKEN == "Wklej_tutaj_swój_token_między_cudzysłowy":
+        print("[BŁĄD] Wklej swój TOKEN bota w zmiennej TOKEN przed uruchomieniem.")
+        sys.exit(1)
+    try:
+        bot.run(TOKEN)
+    except discord.PrivilegedIntentsRequired:
+        print("[BŁĄD] Włącz Presence Intent, Server Members Intent i Message Content Intent w Discord Developer Portal.")
+        sys.exit(1)
